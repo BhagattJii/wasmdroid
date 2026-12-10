@@ -1,0 +1,139 @@
+name: Build Android image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: artifacts-android-image
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RELEASE_TAG: artifacts-android-image
+
+    steps:
+      # 1. Make room for the input VM, partition trees and final EROFS.
+      - name: Free hosted-runner disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo rm -f /swapfile /swap.img || true
+          df -h /
+
+      # 2. Fail before the large download if the host cannot do the build.
+      - name: Verify EROFS mounts and workspace xattrs
+        run: |
+          sudo modprobe erofs || true
+          if ! grep -w erofs /proc/filesystems; then
+            echo "::error::The hosted runner's kernel does not expose EROFS mount support after modprobe."
+            exit 1
+          fi
+          probe="$GITHUB_WORKSPACE/.wasmdroid-xattr-probe"
+          rm -f "$probe"
+          touch "$probe"
+          if ! sudo python3 -c 'import os, sys; p = sys.argv[1]; v = b"u:object_r:system_file:s0\0"; os.setxattr(p, "security.selinux", v); assert os.getxattr(p, "security.selinux") == v' "$probe"; then
+            rm -f "$probe"
+            echo "::error::$GITHUB_WORKSPACE does not support the security.selinux xattrs required by the Android image build."
+            exit 1
+          fi
+          rm -f "$probe"
+          echo "EROFS mounts and SELinux xattrs are supported."
+
+      # 3. Check out wasmdroid and its pinned unkernel submodule.
+      - name: Check out repository and unkernel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          submodules: true
+          persist-credentials: false
+
+      # 4. Host tools: erofs-utils itself is built directly with zig cc.
+      - name: Install Android image host tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            bash ca-certificates coreutils curl e2fsprogs findutils gawk git grep gzip \
+            mount openssl patch python3 sed tar util-linux zstd
+
+      - name: Set up Zig 0.16.0
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      # 5. Reuse the pinned VM, app and source downloads when possible.
+      - name: Restore Android downloads
+        id: android-downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: unkernel/vendor/downloads
+          key: android-downloads-${{ hashFiles('unkernel/guest/distro/android/pins.sh', 'unkernel/guest/lib/image.sh') }}
+          restore-keys: android-downloads-
+
+      # 6. Build only on the GitHub-hosted runner.
+      - name: Build android.erofs and metadata
+        working-directory: unkernel
+        run: sudo env ZIG="$(command -v zig)" guest/build.sh distro android
+
+      # 7. Preserve downloads even after a failed build and unblock later steps.
+      - name: Fix ownership of root-created outputs
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" unkernel/vendor/downloads unkernel/vendor/build/android 2>/dev/null || true
+
+      - name: Save Android downloads
+        if: always() && steps.android-downloads.outcome == 'success' && steps.android-downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: unkernel/vendor/downloads
+          key: ${{ steps.android-downloads.outputs.cache-primary-key }}
+
+      # 8. Check all release inputs before publishing.
+      - name: Verify Android image outputs
+        run: |
+          for f in android.erofs android.erofs.sha256 android.id image.json; do
+            test -s "unkernel/vendor/build/android/$f" || {
+              echo "::error::Missing or empty unkernel/vendor/build/android/$f"
+              exit 1
+            }
+          done
+          stat -c '%n: %s bytes' \
+            unkernel/vendor/build/android/android.erofs \
+            unkernel/vendor/build/android/android.erofs.sha256 \
+            unkernel/vendor/build/android/android.id \
+            unkernel/vendor/build/android/image.json
+          printf '\nandroid.id:\n'
+          cat unkernel/vendor/build/android/android.id
+          printf '\nandroid.erofs.sha256:\n'
+          cat unkernel/vendor/build/android/android.erofs.sha256
+
+      # 9. Publish the four files, replacing assets from an earlier run.
+      - name: Publish Android image release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Android image artifacts" \
+              --notes "Android EROFS and metadata built by .github/workflows/2-build-android-image.yml from $GITHUB_SHA."
+          fi
+          cd unkernel/vendor/build/android
+          gh release upload "$RELEASE_TAG" \
+            android.erofs android.erofs.sha256 android.id image.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
