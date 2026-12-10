@@ -1,0 +1,259 @@
+name: Build kernels, GL and distros
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: artifacts-kernel-gl
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      KW_RELEASE: "1"
+      RELEASE_TAG: artifacts-kernel-gl
+
+    steps:
+      # 1. Make room for LLVM, two kernel variants, distro images and GL.
+      - name: Free hosted-runner disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo rm -f /swapfile /swap.img || true
+          df -h /
+
+      # 2. Check out wasmdroid and its pinned unkernel submodule.
+      - name: Check out repository and unkernel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          submodules: true
+          persist-credentials: false
+
+      # 3. Toolchain setup and caches, mirrored from unkernel's release.yml.
+      - name: Install clang 22 and host tools
+        run: |
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
+            sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+
+      - name: Set up Zig 0.16.0
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - name: Set up Node 26
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Set up pnpm 12.14.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.14.0
+          cache: true
+          cache_dependency_path: unkernel/pnpm-lock.yaml
+
+      - name: Check prerequisites
+        working-directory: unkernel
+        run: ./setup.sh --check
+
+      - name: Cache keys
+        id: keys
+        working-directory: unkernel
+        run: |
+          {
+            echo "linux=$(sed -n 's/^LINUX_BASE=//p' kernel/build.sh)"
+            echo "llvm=$(sed -n 's/^LLVM_COMMIT=//p' kernel/build.sh)"
+            echo "clang=$(clang --version | head -1 | sha256sum | cut -c1-16)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore patched toolchain
+        id: toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            unkernel/vendor/build/lld22/bin/lld
+            unkernel/vendor/toolchain/bin
+          key: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ hashFiles('unkernel/kernel/patches/llvm/**') }}
+          restore-keys: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ steps.keys.outputs.clang }}-${{ hashFiles('unkernel/kernel/patches/llvm/**') }}
+
+      - name: Build patched wasm-ld when not cached
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        working-directory: unkernel
+        run: |
+          if [ -x vendor/toolchain/bin/wasm-ld ]; then
+            echo "restored from ${{ steps.toolchain.outputs.cache-matched-key }}"
+          else
+            kernel/build.sh toolchain
+          fi
+
+      - name: Save patched toolchain
+        if: always() && steps.toolchain.outcome == 'success' && steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            unkernel/vendor/build/lld22/bin/lld
+            unkernel/vendor/toolchain/bin
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+
+      - name: Restore pinned downloads
+        id: downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: unkernel/vendor/downloads
+          key: downloads-${{ hashFiles('unkernel/kernel/tools/env.sh', 'unkernel/kernel/build.sh', 'unkernel/guest/**/pins.sh', 'unkernel/gl/wasm/pins.sh', 'unkernel/vk/pins.sh') }}
+          restore-keys: downloads-
+
+      - name: Restore patched Linux source
+        id: linux-src
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: unkernel/vendor/src/linux-wasm-kernel
+          key: linux-src-${{ steps.keys.outputs.linux }}-${{ hashFiles('unkernel/kernel/patches/linux/**') }}
+
+      - name: Restore default kernel build outputs
+        id: kernel-out
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            unkernel/vendor/build/kernel
+            unkernel/vendor/build/kernel-smp
+          key: kernel-out-${{ steps.keys.outputs.clang }}-${{ hashFiles('unkernel/kernel/patches/linux/**', 'unkernel/kernel/tools/fake-llvm/**') }}-${{ hashFiles('unkernel/src/**', 'unkernel/include/**', 'unkernel/build.zig', 'unkernel/build.zig.zon', 'unkernel/kernel/build.sh') }}
+          restore-keys: kernel-out-${{ steps.keys.outputs.clang }}-${{ hashFiles('unkernel/kernel/patches/linux/**', 'unkernel/kernel/tools/fake-llvm/**') }}-
+
+      - name: Drop kernel outputs that do not match the restored source
+        if: steps.linux-src.outputs.cache-hit != 'true'
+        working-directory: unkernel
+        run: rm -rf vendor/build/kernel vendor/build/kernel-smp
+
+      # 4. Build reusable artifacts inside unkernel/ (never on the local machine).
+      - name: Build baseline kwemu libraries
+        working-directory: unkernel
+        run: |
+          zig build -Dkwemu-jit=true -Dcpu=baseline
+          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp
+
+      - name: Build default UP and SMP kernels
+        working-directory: unkernel
+        env:
+          KWEMU: ${{ github.workspace }}/unkernel/zig-out/lib/libkwemu.a
+          KWEMU_SMP: ${{ github.workspace }}/unkernel/vendor/build/kwemu-smp/lib/libkwemu.a
+        run: |
+          kernel/build.sh kernel
+          kernel/build.sh smp
+
+      - name: Install npm dependencies for distro tooling
+        working-directory: unkernel
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and export the default kernel bundle
+        working-directory: unkernel
+        env:
+          KWEMU: ${{ github.workspace }}/unkernel/zig-out/lib/libkwemu.a
+          KWEMU_SMP: ${{ github.workspace }}/unkernel/vendor/build/kwemu-smp/lib/libkwemu.a
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          kernel/build.sh datadisk
+          KW_SMP=1 kernel/build.sh base
+          cp vendor/build/bundle/unkernel.wasm "$GITHUB_WORKSPACE/out/default.wasm"
+
+      - name: Save patched Linux source
+        if: always() && steps.linux-src.outcome == 'success' && steps.linux-src.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: unkernel/vendor/src/linux-wasm-kernel
+          key: ${{ steps.linux-src.outputs.cache-primary-key }}
+
+      - name: Save default kernel build outputs
+        if: always() && steps.kernel-out.outcome == 'success' && steps.kernel-out.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            unkernel/vendor/build/kernel
+            unkernel/vendor/build/kernel-smp
+          key: ${{ steps.kernel-out.outputs.cache-primary-key }}
+
+      - name: Build and export the Android kernel bundle
+        working-directory: unkernel
+        run: |
+          for s in kernel smp datadisk base; do KW_BUILD=vendor/build-android KW_EXTRA_CONFIG=android.config kernel/build.sh $s; done
+          cp vendor/build-android/bundle/unkernel.wasm "$GITHUB_WORKSPACE/out/android-wasmdroid.wasm"
+          cd "$GITHUB_WORKSPACE/out"
+          sha256sum android-wasmdroid.wasm > android-wasmdroid.wasm.sha256
+
+      - name: Build and package the GL renderer
+        working-directory: unkernel
+        run: |
+          gl/wasm/build.sh
+          tar -C vendor/build/gl-wasm -czf "$GITHUB_WORKSPACE/out/gl-wasm.tar.gz" virgl.mjs virgl.wasm
+
+      - name: Build and package the distro images required by the web build
+        working-directory: unkernel
+        run: |
+          KW_DISTRO_FORMATS=erofs kernel/build.sh distro 2>&1 | tee distro.log
+          if grep -q "has no apt cache" distro.log; then
+            echo "::error::the Debian image was built without apt's cache"
+            exit 1
+          fi
+          test -s vendor/build/distro/distros.json
+          test -s vendor/build/distro/alpine.erofs
+          test -s vendor/build/distro/alpine.id
+          test -s vendor/build/distro/debian.erofs
+          test -s vendor/build/distro/debian.id
+          cd vendor/build/distro
+          tar -czf "$GITHUB_WORKSPACE/out/distros.tar.gz" distros.json ./*.erofs ./*.id
+
+      - name: Save pinned downloads
+        if: always() && steps.downloads.outcome == 'success' && steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: unkernel/vendor/downloads
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
+
+      # 5. Verify/log hashes and publish every output to the fixed release.
+      - name: Print artifact hashes and compare the Android kernel pin
+        run: |
+          find "$GITHUB_WORKSPACE/out" -maxdepth 1 -type f -print0 | sort -z | xargs -0 sha256sum
+          expected="$(tr -d '[:space:]' < site/android-kernel.sha256)"
+          actual="$(sha256sum "$GITHUB_WORKSPACE/out/android-wasmdroid.wasm" | cut -d' ' -f1)"
+          if [ "$actual" = "$expected" ]; then
+            echo "Android kernel hash matches site/android-kernel.sha256: $actual"
+          else
+            echo "::warning::Android kernel hash mismatch (not failing the build): expected $expected, got $actual"
+          fi
+
+      - name: Publish artifacts to the artifacts-kernel-gl release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Kernel + GL + distro artifacts" \
+              --notes "Reusable artifacts built by .github/workflows/1-build-kernels-gl.yml from $GITHUB_SHA."
+          fi
+          gh release upload "$RELEASE_TAG" "$GITHUB_WORKSPACE"/out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
