@@ -125,6 +125,58 @@ jobs:
           key: downloads-${{ hashFiles('unkernel/kernel/tools/env.sh', 'unkernel/kernel/build.sh', 'unkernel/guest/**/pins.sh', 'unkernel/gl/wasm/pins.sh', 'unkernel/vk/pins.sh') }}
           restore-keys: downloads-
 
+      # Alpine's rolling package directory can briefly 404 an older pinned
+      # file while a newer revision propagates. Pre-seed every Alpine input
+      # used by the default base, Android base and Alpine distro, with 404
+      # retries and mirror fallback. fetch_verified() then skips these URLs.
+      - name: Pre-seed and verify pinned Alpine inputs
+        working-directory: unkernel
+        run: |
+          fetch_pinned() {
+            local dest="$1" sum="$2" relpath="$3" host url
+            if [ -f "$dest" ] && printf '%s  %s\n' "$sum" "$dest" | sha256sum -c --status; then
+              echo "verified cached $dest"
+              return 0
+            fi
+            mkdir -p "$(dirname "$dest")"
+            rm -f "$dest" "$dest.part"
+            for host in \
+              dl-cdn.alpinelinux.org \
+              dl-3.alpinelinux.org \
+              dl-4.alpinelinux.org \
+              dl-5.alpinelinux.org; do
+              url="https://$host/alpine/$relpath"
+              echo "fetching $url"
+              if curl -fL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 \
+                   -o "$dest.part" "$url" &&
+                 printf '%s  %s\n' "$sum" "$dest.part" | sha256sum -c --status; then
+                mv "$dest.part" "$dest"
+                return 0
+              fi
+              rm -f "$dest.part"
+              echo "::warning::Download failed or checksum mismatched for $url; trying the next mirror"
+            done
+            echo "::error::Could not download and verify $relpath (SHA-256 $sum)"
+            return 1
+          }
+
+          fetch_pinned \
+            vendor/downloads/busybox-static-1.37.0-r31.apk \
+            965777e06b94bf11981d5f4ecdfcd577879f4b0dda544294d1dd3f72b217bc75 \
+            v3.24/main/aarch64/busybox-static-1.37.0-r31.apk
+          fetch_pinned \
+            vendor/downloads/alpine-minirootfs-3.24.4-aarch64.tar.gz \
+            4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de \
+            v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz
+          fetch_pinned \
+            vendor/downloads/alpine-apks/doas-6.8.2-r8.apk \
+            7d35ce1a0a76de43f7621e2099e45bfd83e6d8cf667db657633ab1f374d05f72 \
+            v3.24/main/aarch64/doas-6.8.2-r8.apk
+          fetch_pinned \
+            vendor/downloads/alpine-apks/doas-sudo-shim-0.2.0-r0.apk \
+            731e5a2b9e564c66c10fa98f5db2dc8f8c55ae31017ec5068744d31116691822 \
+            v3.24/main/aarch64/doas-sudo-shim-0.2.0-r0.apk
+
       - name: Restore patched Linux source
         id: linux-src
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
