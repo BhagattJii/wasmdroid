@@ -125,27 +125,32 @@ jobs:
           key: downloads-${{ hashFiles('unkernel/kernel/tools/env.sh', 'unkernel/kernel/build.sh', 'unkernel/guest/**/pins.sh', 'unkernel/gl/wasm/pins.sh', 'unkernel/vk/pins.sh') }}
           restore-keys: downloads-
 
-      # Alpine's rolling package directory can briefly 404 an older pinned
-      # file while a newer revision propagates. Pre-seed every Alpine input
-      # used by the default base, Android base and Alpine distro, with 404
-      # retries and mirror fallback. fetch_verified() then skips these URLs.
+      # Alpine's rolling package directory can 404 an older pinned file
+      # while a newer revision propagates. Pre-seed every Alpine input from
+      # our SHA-256-verified artifacts-build-inputs release, with Alpine
+      # mirrors as fallback. fetch_verified() then skips these URLs.
       - name: Pre-seed and verify pinned Alpine inputs
         working-directory: unkernel
         run: |
           fetch_pinned() {
-            local dest="$1" sum="$2" relpath="$3" host url
+            local dest="$1" sum="$2" relpath="$3" host url asset
+            local urls=()
             if [ -f "$dest" ] && printf '%s  %s\n' "$sum" "$dest" | sha256sum -c --status; then
               echo "verified cached $dest"
               return 0
             fi
             mkdir -p "$(dirname "$dest")"
             rm -f "$dest" "$dest.part"
+            asset="${relpath##*/}"
+            urls+=("https://github.com/$GITHUB_REPOSITORY/releases/download/artifacts-build-inputs/$asset")
             for host in \
               dl-cdn.alpinelinux.org \
               dl-3.alpinelinux.org \
               dl-4.alpinelinux.org \
               dl-5.alpinelinux.org; do
-              url="https://$host/alpine/$relpath"
+              urls+=("https://$host/alpine/$relpath")
+            done
+            for url in "${urls[@]}"; do
               echo "fetching $url"
               if curl -fL --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 \
                    -o "$dest.part" "$url" &&
