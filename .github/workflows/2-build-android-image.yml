@@ -84,6 +84,16 @@ jobs:
           key: android-downloads-${{ hashFiles('unkernel/guest/distro/android/pins.sh', 'unkernel/guest/lib/image.sh') }}
           restore-keys: android-downloads-
 
+      # The root build creates vendor/downloads; keep its parent user-writable
+      # for the setpriv invocation that compiles erofs-utils as the runner.
+      - name: Prepare user-writable vendor directories
+        run: |
+          mkdir -p \
+            unkernel/vendor/downloads \
+            unkernel/vendor/toolchain \
+            unkernel/vendor/build/android
+          sudo chown -R "$(id -u):$(id -g)" unkernel/vendor
+
       # 6. Build only on the GitHub-hosted runner.
       - name: Build android.erofs and metadata
         working-directory: unkernel
