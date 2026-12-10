@@ -17,7 +17,7 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     env:
       RELEASE_TAG: artifacts-android-image
 
@@ -75,6 +75,15 @@ jobs:
         with:
           version: 0.16.0
 
+      # Reuse the statically compiled erofs-utils and their bundled codecs.
+      - name: Restore Android toolchain
+        id: android-toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: unkernel/vendor/toolchain
+          key: android-toolchain-${{ hashFiles('unkernel/guest/tools/erofs-utils.sh', 'unkernel/guest/lib/image.sh') }}
+          restore-keys: android-toolchain-
+
       # 5. Reuse the pinned VM, app and source downloads when possible.
       - name: Restore Android downloads
         id: android-downloads
@@ -102,7 +111,18 @@ jobs:
       # 7. Preserve downloads even after a failed build and unblock later steps.
       - name: Fix ownership of root-created outputs
         if: always()
-        run: sudo chown -R "$(id -u):$(id -g)" unkernel/vendor/downloads unkernel/vendor/build/android 2>/dev/null || true
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" \
+            unkernel/vendor/downloads \
+            unkernel/vendor/toolchain \
+            unkernel/vendor/build/android 2>/dev/null || true
+
+      - name: Save Android toolchain
+        if: always() && steps.android-toolchain.outcome == 'success' && steps.android-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: unkernel/vendor/toolchain
+          key: ${{ steps.android-toolchain.outputs.cache-primary-key }}
 
       - name: Save Android downloads
         if: always() && steps.android-downloads.outcome == 'success' && steps.android-downloads.outputs.cache-hit != 'true'
