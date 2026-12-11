@@ -1,0 +1,4 @@
+-keep class org.java_websocket.** { *; }
+-keep class androidx.browser.** { *; }
+-keep class com.wasmdroid.companion.** { *; }
+-dontwarn org.slf4j.**

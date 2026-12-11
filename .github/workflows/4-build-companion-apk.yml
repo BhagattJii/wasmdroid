@@ -1,0 +1,124 @@
+name: Build Companion APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "companion-android/**"
+      - ".github/workflows/4-build-companion-apk.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: companion-apk
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.9 and caches
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Generate the Gradle wrapper
+        working-directory: companion-android
+        run: |
+          gradle wrapper --gradle-version 8.9
+          chmod +x gradlew
+
+      - name: Run Wisp protocol unit tests
+        working-directory: companion-android
+        run: ./gradlew test
+
+      - name: Assemble the release APK
+        working-directory: companion-android
+        run: ./gradlew assembleRelease
+
+      - name: Zipalign and sign with APK Signature Scheme v2 and v3
+        working-directory: companion-android
+        env:
+          COMPANION_KEYSTORE_B64: ${{ secrets.COMPANION_KEYSTORE_B64 }}
+          COMPANION_KEYSTORE_PASS: ${{ secrets.COMPANION_KEYSTORE_PASS }}
+          COMPANION_KEY_ALIAS: ${{ secrets.COMPANION_KEY_ALIAS }}
+          COMPANION_KEY_PASS: ${{ secrets.COMPANION_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk" || { echo "Android SDK is not configured" >&2; exit 1; }
+          build_tools="$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          test -x "$build_tools/apksigner"
+          test -x "$build_tools/zipalign"
+
+          keystore="$RUNNER_TEMP/companion.keystore"
+          if [ -n "$COMPANION_KEYSTORE_B64" ]; then
+            if [ -z "$COMPANION_KEYSTORE_PASS" ] || [ -z "$COMPANION_KEY_ALIAS" ] || [ -z "$COMPANION_KEY_PASS" ]; then
+              echo "COMPANION_KEYSTORE_B64 also needs COMPANION_KEYSTORE_PASS, COMPANION_KEY_ALIAS and COMPANION_KEY_PASS" >&2
+              exit 1
+            fi
+            printf '%s' "$COMPANION_KEYSTORE_B64" | base64 --decode > "$keystore"
+          else
+            COMPANION_KEYSTORE_PASS=android
+            COMPANION_KEY_ALIAS=companion
+            COMPANION_KEY_PASS=android
+            keytool -genkeypair -noprompt \
+              -keystore "$keystore" -storetype PKCS12 \
+              -storepass "$COMPANION_KEYSTORE_PASS" -keypass "$COMPANION_KEY_PASS" \
+              -alias "$COMPANION_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Wasmdroid Companion, OU=Wasmdroid, O=Wasmdroid, L=Local, ST=Local, C=US"
+          fi
+
+          apk_input="$PWD/app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk_input"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          "$build_tools/zipalign" -f -p 4 "$apk_input" "$RUNNER_TEMP/companion-aligned.apk"
+          "$build_tools/apksigner" sign \
+            --ks "$keystore" \
+            --ks-key-alias "$COMPANION_KEY_ALIAS" \
+            --ks-pass "pass:$COMPANION_KEYSTORE_PASS" \
+            --key-pass "pass:$COMPANION_KEY_PASS" \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$GITHUB_WORKSPACE/out/wasmdroid-companion.apk" \
+            "$RUNNER_TEMP/companion-aligned.apk"
+          "$build_tools/apksigner" verify --verbose --print-certs "$GITHUB_WORKSPACE/out/wasmdroid-companion.apk"
+          cd "$GITHUB_WORKSPACE/out"
+          sha256sum wasmdroid-companion.apk > wasmdroid-companion.apk.sha256
+          stat -c 'Signed APK: %n (%s bytes)' wasmdroid-companion.apk wasmdroid-companion.apk.sha256
+
+      - name: Publish the Companion APK release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view companion-apk --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create companion-apk \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Wasmdroid Companion APK" \
+              --notes "Loopback-only Wisp v1 Companion built and tested by .github/workflows/4-build-companion-apk.yml from $GITHUB_SHA."
+          fi
+          gh release upload companion-apk \
+            "$GITHUB_WORKSPACE/out/wasmdroid-companion.apk" \
+            "$GITHUB_WORKSPACE/out/wasmdroid-companion.apk.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
