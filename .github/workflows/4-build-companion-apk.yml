@@ -87,8 +87,14 @@ jobs:
               -dname "CN=Wasmdroid Companion, OU=Wasmdroid, O=Wasmdroid, L=Local, ST=Local, C=US"
           fi
 
-          apk_input="$PWD/app/build/outputs/apk/release/app-release.apk"
+          mapfile -t apk_candidates < <(find "$PWD/app/build/outputs/apk/release" -maxdepth 1 -type f -name '*.apk' | sort)
+          if [ "${#apk_candidates[@]}" -ne 1 ]; then
+            printf 'Expected exactly one release APK, found %s\n' "${#apk_candidates[@]}" >&2
+            exit 1
+          fi
+          apk_input="${apk_candidates[0]}"
           test -s "$apk_input"
+          echo "Release APK input: $apk_input"
           mkdir -p "$GITHUB_WORKSPACE/out"
           "$build_tools/zipalign" -f -p 4 "$apk_input" "$RUNNER_TEMP/companion-aligned.apk"
           "$build_tools/apksigner" sign \
