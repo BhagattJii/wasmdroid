@@ -69,6 +69,8 @@ function json(status, body, extra = {}) {
 
 /** POST /session: verify the Turnstile token, then hand out the signed cookie. */
 async function openSession(request, env) {
+	// Public/proxy mode needs no Turnstile secret, signing key or cookie.
+	if (env.REQUIRE_TURNSTILE !== "1") return json(200, { ok: true });
 	let token;
 	try {
 		token = (await request.json())?.token;
@@ -120,7 +122,7 @@ async function openWisp(request, env) {
 	if (method !== "GET") return fail(405, "GET only", method, { allow: "GET" });
 	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return fail(426, "websocket only", method);
 	if (request.headers.get("origin") !== new URL(request.url).origin) return fail(403, "forbidden", method);
-	if (!(await hasSession(request, env))) return fail(403, "forbidden", method);
+	if (env.REQUIRE_TURNSTILE === "1" && !(await hasSession(request, env))) return fail(403, "forbidden", method);
 	if (!env.WISP_KEY) return fail(503, "unavailable", method);
 	const ip = request.headers.get("cf-connecting-ip")?.trim();
 	if (!ip) return fail(503, "unavailable", method);
@@ -199,6 +201,37 @@ function headers(size, etag, key, extra) {
 	};
 }
 
+/** Stream the public Android image through the Worker's origin, without an R2 binding or buffering the file. */
+async function proxyImage(request, env, method) {
+	if (!env.ANDROID_IMAGE_URL) return fail(503, "unavailable", method);
+	const headers = new Headers();
+	for (const name of ["range", "if-none-match", "if-modified-since"]) {
+		const value = request.headers.get(name);
+		if (value !== null) headers.set(name, value);
+	}
+	let upstream;
+	try {
+		upstream = await globalThis.fetch(env.ANDROID_IMAGE_URL, { method, headers, redirect: "follow" });
+	} catch {
+		return fail(502, "bad gateway", method);
+	}
+	const out = new Headers({
+		...ISOLATION,
+		"accept-ranges": "bytes",
+		"cache-control": "no-cache",
+		"content-type": "application/octet-stream",
+	});
+	for (const name of ["content-length", "content-range", "etag", "last-modified"]) {
+		const value = upstream.headers.get(name);
+		if (value !== null) out.set(name, value);
+	}
+	return new Response(method === "HEAD" || upstream.status === 304 ? null : upstream.body, {
+		status: upstream.status,
+		statusText: upstream.statusText,
+		headers: out,
+	});
+}
+
 export default {
 	async fetch(request, env) {
 		const method = request.method;
@@ -209,9 +242,11 @@ export default {
 		}
 		if (pathname === "/wisp/") return openWisp(request, env);
 		if (method !== "GET" && method !== "HEAD") return fail(405, "GET or HEAD only", method, { allow: "GET, HEAD" });
-		if (needsSession(pathname) && !(await hasSession(request, env))) return fail(403, "forbidden", method);
+		if (env.REQUIRE_TURNSTILE === "1" && needsSession(pathname) && !(await hasSession(request, env))) return fail(403, "forbidden", method);
 		const key = keyFor(pathname);
 		if (key === null) return fail(404, "not found", method);
+		if (!env.BUCKET && IMAGE_PATH.test(pathname)) return proxyImage(request, env, method);
+		if (!env.BUCKET) return fail(503, "unavailable", method);
 
 		if (method === "HEAD") {
 			const obj = await env.BUCKET.head(key);

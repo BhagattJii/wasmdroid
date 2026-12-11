@@ -40,7 +40,7 @@ async function call(pathname, init = {}) {
 	const c = cookie === undefined ? validCookie() : cookie;
 	if (c !== null) headers.set("cookie", c);
 	const bucket = fileBucket((k) => files[k] ?? null);
-	const env = { BUCKET: bucket, TURNSTILE_SECRET, COOKIE_KEY };
+	const env = { BUCKET: bucket, TURNSTILE_SECRET, COOKIE_KEY, REQUIRE_TURNSTILE: "1" };
 	const res = await worker.fetch(new Request(`http://x.test${pathname}`, { ...rest, headers }), env);
 	return { res, bucket, bytes: Buffer.from(await res.arrayBuffer()) };
 }
@@ -56,7 +56,7 @@ async function session(token, ip = "203.0.113.7", verdict = true) {
 		const headers = { "content-type": "application/json", "cf-connecting-ip": ip };
 		const res = await worker.fetch(
 			new Request("http://x.test/session", { method: "POST", headers, body: JSON.stringify({ token }) }),
-			{ BUCKET: fileBucket(() => null), TURNSTILE_SECRET, COOKIE_KEY },
+			{ BUCKET: fileBucket(() => null), TURNSTILE_SECRET, COOKIE_KEY, REQUIRE_TURNSTILE: "1" },
 		);
 		return { res, seen, json: await res.json() };
 	} finally {
@@ -252,7 +252,7 @@ test("POST /session with a missing token or bad body is 403 without calling site
 	globalThis.fetch = async () => { called = true; return new Response("{}"); };
 	try {
 		for (const body of ["not json", "{}", '{"token":5}', '{"token":""}']) {
-			const res = await worker.fetch(new Request("http://x.test/session", { method: "POST", body }), { BUCKET: fileBucket(() => null), TURNSTILE_SECRET, COOKIE_KEY });
+			const res = await worker.fetch(new Request("http://x.test/session", { method: "POST", body }), { BUCKET: fileBucket(() => null), TURNSTILE_SECRET, COOKIE_KEY, REQUIRE_TURNSTILE: "1" });
 			assert.equal(res.status, 403, body);
 			assert.equal(res.headers.get("x-wasmdroid"), "1");
 		}
@@ -318,6 +318,110 @@ test("every answer carries x-wasmdroid: 1 (200, 206, 304, 403, 404, 405, 416)", 
 	}
 });
 
+// --- GitHub Releases proxy and optional Turnstile bypass ---
+const ANDROID_URL = "https://github.com/BhagattJii/wasmdroid/releases/download/artifacts-android-image/android.erofs";
+
+async function proxyCall(pathname, init, respond) {
+	const calls = [];
+	const real = globalThis.fetch;
+	globalThis.fetch = async (url, options = {}) => {
+		calls.push({ url: String(url), method: options.method ?? "GET", redirect: options.redirect, headers: new Headers(options.headers) });
+		return respond();
+	};
+	try {
+		const res = await worker.fetch(new Request(`http://x.test${pathname}`, init), { ANDROID_IMAGE_URL: ANDROID_URL, REQUIRE_TURNSTILE: "0" });
+		const directBody = res.body;
+		return { res, calls, directBody, bytes: Buffer.from(await res.arrayBuffer()) };
+	} finally {
+		globalThis.fetch = real;
+	}
+}
+
+function assertProxyHeaders(res) {
+	assert.equal(res.headers.get("x-wasmdroid"), "1");
+	assert.equal(res.headers.get("cache-control"), "no-cache");
+	assert.equal(res.headers.get("accept-ranges"), "bytes");
+	assert.equal(res.headers.get("content-type"), "application/octet-stream");
+	isolated(res);
+}
+
+test("proxy GET 200 streams the upstream body without a cookie or R2", async () => {
+	const body = new ReadableStream({ start(c) { c.enqueue(data); c.close(); } });
+	const { res, calls, directBody, bytes } = await proxyCall("/files/distros/android.erofs", {}, () => new Response(body, {
+		status: 200,
+		headers: { "content-length": String(SIZE), etag: '"release-etag"' },
+	}));
+	assert.equal(res.status, 200);
+	assert.equal(directBody, body, "the Worker must return the exact upstream stream");
+	assert.deepEqual(bytes, data);
+	assert.equal(res.headers.get("content-length"), String(SIZE));
+	assert.equal(res.headers.get("etag"), '"release-etag"');
+	assertProxyHeaders(res);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].url, ANDROID_URL);
+	assert.equal(calls[0].method, "GET");
+	assert.equal(calls[0].redirect, "follow");
+});
+
+test("proxy 206 forwards Range and validators with Content-Range", async () => {
+	const { res, calls, bytes } = await proxyCall("/files/distros/android-0123456789abcdef.erofs", {
+		headers: { range: "bytes=0-99", "if-none-match": '"old"', "if-modified-since": "Wed, 09 Dec 2026 00:00:00 GMT" },
+	}, () => new Response(data.subarray(0, 100), {
+		status: 206,
+		headers: { "content-length": "100", "content-range": `bytes 0-99/${SIZE}`, etag: '"release-etag"' },
+	}));
+	assert.equal(res.status, 206);
+	assert.deepEqual(bytes, data.subarray(0, 100));
+	assert.equal(res.headers.get("content-range"), `bytes 0-99/${SIZE}`);
+	assert.equal(res.headers.get("content-length"), "100");
+	assertProxyHeaders(res);
+	assert.equal(calls[0].headers.get("range"), "bytes=0-99");
+	assert.equal(calls[0].headers.get("if-none-match"), '"old"');
+	assert.equal(calls[0].headers.get("if-modified-since"), "Wed, 09 Dec 2026 00:00:00 GMT");
+});
+
+test("proxy HEAD preserves status and Content-Length with no body", async () => {
+	const { res, calls, bytes } = await proxyCall("/files/distros/android.erofs", { method: "HEAD" }, () => new Response(null, {
+		status: 200,
+		headers: { "content-length": "948854784", etag: '"release-etag"' },
+	}));
+	assert.equal(res.status, 200);
+	assert.equal(bytes.length, 0);
+	assert.equal(res.headers.get("content-length"), "948854784");
+	assertProxyHeaders(res);
+	assert.equal(calls[0].method, "HEAD");
+	assert.equal(calls[0].redirect, "follow");
+});
+
+test("proxy preserves 304, 404 and 416 statuses", async () => {
+	for (const [status, contentRange] of [[304, null], [404, null], [416, `bytes */${SIZE}`]]) {
+		const { res } = await proxyCall("/files/distros/android.erofs", {}, () => new Response(null, {
+			status,
+			headers: { "content-length": "0", ...(contentRange ? { "content-range": contentRange } : {}) },
+		}));
+		assert.equal(res.status, status);
+		assert.equal(res.headers.get("content-range"), contentRange);
+		assertProxyHeaders(res);
+	}
+});
+
+test("REQUIRE_TURNSTILE=0 returns an open session without secrets or a cookie", async () => {
+	const real = globalThis.fetch;
+	let called = false;
+	globalThis.fetch = async () => { called = true; throw new Error("siteverify must not be called"); };
+	try {
+		const res = await worker.fetch(new Request("http://x.test/session", { method: "POST", body: "{}" }), { REQUIRE_TURNSTILE: "0" });
+		assert.equal(res.status, 200);
+		assert.deepEqual(await res.json(), { ok: true });
+		assert.equal(res.headers.get("set-cookie"), null);
+		assert.equal(res.headers.get("x-wasmdroid"), "1");
+		isolated(res);
+		assert.equal(called, false);
+	} finally {
+		globalThis.fetch = real;
+	}
+});
+
 // --- /wisp/ ---
 const WISP_KEY = "test-wisp-key";
 const SITE = "https://wasmdroid.test";
@@ -333,7 +437,7 @@ async function wisp({ method = "GET", headers = {}, cookie = validCookie(), env 
 	try {
 		const h = new Headers({ upgrade: "websocket", connection: "Upgrade", origin: SITE, "cf-connecting-ip": "203.0.113.9", ...headers });
 		if (cookie !== null) h.set("cookie", cookie);
-		const res = await worker.fetch(new Request(`${SITE}/wisp/`, { method, headers: h }), { COOKIE_KEY, WISP_KEY, ...env });
+		const res = await worker.fetch(new Request(`${SITE}/wisp/`, { method, headers: h }), { COOKIE_KEY, WISP_KEY, REQUIRE_TURNSTILE: "1", ...env });
 		return { res, calls };
 	} finally {
 		globalThis.fetch = real;
@@ -344,6 +448,12 @@ test("/wisp/ without the cookie is 403 and opens no upstream", async () => {
 	const { res, calls } = await wisp({ cookie: null });
 	assert.equal(res.status, 403);
 	assert.equal(calls.length, 0);
+});
+
+test("/wisp/ accepts a cookie-less request when Turnstile is disabled", async () => {
+	const { res, calls } = await wisp({ cookie: null, env: { REQUIRE_TURNSTILE: "0" } });
+	assert.equal(res.status, 101);
+	assert.equal(calls.length, 1);
 });
 
 test("/wisp/ with another Origin is 403", async () => {
