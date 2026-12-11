@@ -1,20 +1,33 @@
 package com.wasmdroid.companion
 
+import org.java_websocket.client.WebSocketClient
+import org.java_websocket.handshake.ServerHandshake
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.DataInputStream
-import java.net.HttpClient
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.URI
-import java.net.http.WebSocket
 import java.nio.ByteBuffer
-import java.util.concurrent.CompletionStage
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+
+private class TestClient(url: String) : WebSocketClient(URI.create(url)) {
+	val frames = LinkedBlockingQueue<ByteArray>()
+
+	override fun onOpen(handshake: ServerHandshake) = Unit
+	override fun onMessage(message: String?) = Unit
+	override fun onMessage(message: ByteBuffer) {
+		val bytes = ByteArray(message.remaining())
+		message.get(bytes)
+		frames.add(bytes)
+	}
+	override fun onClose(code: Int, reason: String, remote: Boolean) = Unit
+	override fun onError(ex: Exception) = Unit
+}
 
 class WispProtocolTest {
 	@Test
@@ -39,7 +52,7 @@ class WispProtocolTest {
 		assertEquals(WispProtocol.CONTINUE, WispProtocol.type(frame))
 		assertEquals(0, WispProtocol.streamId(frame))
 		assertEquals(WispProtocol.CREDIT_PACKETS.toLong(), WispProtocol.u32(frame, 5))
-		assertArrayEquals(byteArrayOf(128, 0, 0, 0), WispProtocol.payload(frame))
+		assertArrayEquals(byteArrayOf(128.toByte(), 0.toByte(), 0.toByte(), 0.toByte()), WispProtocol.payload(frame))
 	}
 
 	@Test(timeout = 20_000)
@@ -47,10 +60,10 @@ class WispProtocolTest {
 		val (server, port) = startServer()
 		try {
 			for (path in listOf("/", "/wisp/")) {
-				val (client, frames) = client("ws://127.0.0.1:$port$path")
-				val first = next(frames, WispProtocol.CONTINUE, 0)
+				val client = client("ws://127.0.0.1:$port$path")
+				val first = next(client.frames, WispProtocol.CONTINUE, 0)
 				assertEquals(WispProtocol.CREDIT_PACKETS.toLong(), WispProtocol.u32(first, 5))
-				client.sendClose(WebSocket.NORMAL_CLOSURE, "done").join()
+				client.closeBlocking()
 			}
 		} finally {
 			server.shutdown()
@@ -61,12 +74,12 @@ class WispProtocolTest {
 	fun udpIsRejectedWithBlockedClose() {
 		val (server, port) = startServer()
 		try {
-			val (client, frames) = client("ws://127.0.0.1:$port/wisp/")
-			next(frames, WispProtocol.CONTINUE, 0)
-			client.sendBinary(WispProtocol.connectFrame(9, WispProtocol.STREAM_UDP, "example.com", 53), true).join()
-			val close = next(frames, WispProtocol.CLOSE, 9)
+			val client = client("ws://127.0.0.1:$port/wisp/")
+			next(client.frames, WispProtocol.CONTINUE, 0)
+			client.send(WispProtocol.connectFrame(9, WispProtocol.STREAM_UDP, "example.com", 53))
+			val close = next(client.frames, WispProtocol.CLOSE, 9)
 			assertArrayEquals(byteArrayOf(WispProtocol.CLOSE_BLOCKED.toByte()), WispProtocol.payload(close))
-			client.sendClose(WebSocket.NORMAL_CLOSURE, "done").join()
+			client.closeBlocking()
 		} finally {
 			server.shutdown()
 		}
@@ -88,14 +101,14 @@ class WispProtocolTest {
 		}
 		val (server, port) = startServer()
 		try {
-			val (client, frames) = client("ws://127.0.0.1:$port/wisp/")
-			next(frames, WispProtocol.CONTINUE, 0)
-			client.sendBinary(WispProtocol.connectFrame(1, WispProtocol.STREAM_TCP, "127.0.0.1", echoPort), true).join()
-			next(frames, WispProtocol.CONTINUE, 1)
-			client.sendBinary(WispProtocol.packet(WispProtocol.DATA, 1, "ping".toByteArray()), true).join()
-			val echoed = next(frames, WispProtocol.DATA, 1)
+			val client = client("ws://127.0.0.1:$port/wisp/")
+			next(client.frames, WispProtocol.CONTINUE, 0)
+			client.send(WispProtocol.connectFrame(1, WispProtocol.STREAM_TCP, "127.0.0.1", echoPort))
+			next(client.frames, WispProtocol.CONTINUE, 1)
+			client.send(WispProtocol.packet(WispProtocol.DATA, 1, "ping".toByteArray()))
+			val echoed = next(client.frames, WispProtocol.DATA, 1)
 			assertEquals("ping", String(WispProtocol.payload(echoed)))
-			client.sendClose(WebSocket.NORMAL_CLOSURE, "done").join()
+			client.closeBlocking()
 		} finally {
 			server.shutdown()
 			echo.close()
@@ -112,32 +125,19 @@ class WispProtocolTest {
 		return server to port
 	}
 
-	private fun client(url: String): Pair<WebSocket, LinkedBlockingQueue<ByteBuffer>> {
-		val frames = LinkedBlockingQueue<ByteBuffer>()
-		val listener = object : WebSocket.Listener {
-			override fun onOpen(webSocket: WebSocket) {
-				webSocket.request(1)
-			}
-
-			override fun onBinary(webSocket: WebSocket, data: ByteBuffer, last: Boolean): CompletionStage<*>? {
-				frames.add(data)
-				webSocket.request(1)
-				return null
-			}
-		}
-		val client = HttpClient.newHttpClient().newWebSocketBuilder().buildAsync(URI.create(url), listener).join()
-		return client to frames
+	private fun client(url: String): TestClient {
+		val client = TestClient(url)
+		check(client.connectBlocking()) { "could not connect to $url" }
+		return client
 	}
 
-	private fun next(frames: LinkedBlockingQueue<ByteBuffer>, type: Int, streamId: Int): ByteArray {
+	private fun next(frames: LinkedBlockingQueue<ByteArray>, type: Int, streamId: Int): ByteArray {
 		val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
 		while (true) {
 			val remaining = deadline - System.nanoTime()
 			if (remaining <= 0) throw AssertionError("timed out waiting for Wisp packet 0x${type.toString(16)} on stream $streamId")
-			val frame = frames.poll(remaining, TimeUnit.NANOSECONDS)
+			val bytes = frames.poll(remaining, TimeUnit.NANOSECONDS)
 				?: throw AssertionError("missing Wisp packet 0x${type.toString(16)} on stream $streamId")
-			val bytes = ByteArray(frame.remaining())
-			frame.get(bytes)
 			if (WispProtocol.type(bytes) == type && WispProtocol.streamId(bytes) == streamId) return bytes
 		}
 	}
