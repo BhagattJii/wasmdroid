@@ -131,9 +131,12 @@ class WispServer(
 		}
 	}
 
-	private fun isPublic(address: InetAddress): Boolean =
-		!(address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
-			address.isSiteLocalAddress || address.isUniqueLocalAddress || address.isMulticastAddress)
+	private fun isPublic(address: InetAddress): Boolean {
+		if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
+			address.isSiteLocalAddress || address.isMulticastAddress) return false
+		// Android does not expose Java's isUniqueLocalAddress(): reject IPv6 fc00::/7 explicitly.
+		return address.address.size != 16 || (address.address[0].toInt() and 0xfe) != 0xfc
+	}
 
 	private inner class BlockedAddress : IOException("only public TCP destinations are allowed")
 
@@ -201,12 +204,6 @@ class WispServer(
 
 	override fun onStart() {
 		ready.countDown()
-	}
-
-	override fun onStop() {
-		stopped.set(true)
-		clients.keys.toList().forEach(::closeAll)
-		io.shutdownNow()
 	}
 
 	fun shutdown() {

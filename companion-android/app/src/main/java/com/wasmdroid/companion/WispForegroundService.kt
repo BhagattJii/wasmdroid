@@ -78,7 +78,7 @@ class WispForegroundService : Service() {
 			.setContentText("Local Wisp server • unlimited guest internet")
 			.setContentIntent(open)
 			.setOngoing(true)
-			.setSilent(true)
+			.setOnlyAlertOnce(true)
 			.addAction(Notification.Action.Builder(null, "Stop", stop).build())
 			.build()
 	}
