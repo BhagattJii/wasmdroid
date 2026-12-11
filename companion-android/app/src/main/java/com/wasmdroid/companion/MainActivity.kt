@@ -28,7 +28,7 @@ import java.net.URLEncoder
 
 class MainActivity : Activity() {
 	companion object {
-		private const val DEFAULT_URL = "https://wasmdroid.workers.dev"
+		private const val DEFAULT_URL = "https://wasmdroid.meowboxx.workers.dev"
 		private const val LOCAL_WISP = "ws://127.0.0.1:8765"
 		private const val NOTIFICATION_REQUEST = 40
 	}
