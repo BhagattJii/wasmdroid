@@ -68,11 +68,11 @@ jobs:
 
       - name: Build and patch the custom site
         env:
-          WASMDROID_ANDROID_KERNEL: $PWD/tmp/android-wasmdroid.wasm
-          WASMDROID_IMAGE_DIR: $PWD/tmp/image
-          KW_KERNEL: $PWD/tmp/default.wasm
-          KW_DISTROS: $PWD/tmp/distros
-          KW_GL: $PWD/tmp/gl
+          WASMDROID_ANDROID_KERNEL: ${{ github.workspace }}/tmp/android-wasmdroid.wasm
+          WASMDROID_IMAGE_DIR: ${{ github.workspace }}/tmp/image
+          KW_KERNEL: ${{ github.workspace }}/tmp/default.wasm
+          KW_DISTROS: ${{ github.workspace }}/tmp/distros
+          KW_GL: ${{ github.workspace }}/tmp/gl
           KW_WISP: ws://127.0.0.1:8765
           SKIP_TURNSTILE: "1"
           DISTRO_URL: /files/distros/android.erofs
