@@ -1,0 +1,121 @@
+name: Build and deploy custom site
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_to_cloudflare:
+        description: Deploy to Cloudflare Workers when credentials are available
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository and unkernel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          submodules: true
+          persist-credentials: false
+
+      - name: Set up Node 26
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Set up pnpm 12.14.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.14.0
+          cache: true
+          cache_dependency_path: unkernel/pnpm-lock.yaml
+
+      - name: Install unkernel web dependencies
+        working-directory: unkernel
+        run: pnpm install --frozen-lockfile
+
+      - name: Download prebuilt kernel, GL, distro and Android assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p tmp/gl tmp/distros tmp/image
+          gh release download artifacts-kernel-gl \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern android-wasmdroid.wasm \
+            --pattern default.wasm \
+            --pattern gl-wasm.tar.gz \
+            --pattern distros.tar.gz \
+            --dir tmp \
+            --clobber
+          gh release download artifacts-android-image \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern android.erofs \
+            --pattern android.id \
+            --dir tmp/image \
+            --clobber
+          tar -xzf tmp/gl-wasm.tar.gz -C tmp/gl
+          tar -xzf tmp/distros.tar.gz -C tmp/distros
+
+      - name: Build and patch the custom site
+        env:
+          WASMDROID_ANDROID_KERNEL: $PWD/tmp/android-wasmdroid.wasm
+          WASMDROID_IMAGE_DIR: $PWD/tmp/image
+          KW_KERNEL: $PWD/tmp/default.wasm
+          KW_DISTROS: $PWD/tmp/distros
+          KW_GL: $PWD/tmp/gl
+          KW_WISP: ws://127.0.0.1:8765
+          SKIP_TURNSTILE: "1"
+          DISTRO_URL: /files/distros/android.erofs
+        run: site/build-site.sh
+
+      - name: Verify the assembled site
+        run: |
+          test -s site/dist/index.html
+          test -s site/dist/_android/unkernel.wasm
+          test -s site/dist/_headers
+          du -sh site/dist
+          find site/dist -type f -printf '%s %p\n' | sort -nr | head -n 1
+
+      - name: Test the Worker
+        run: node --test worker/worker.test.mjs
+
+      - name: Upload the assembled site
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasmdroid-site-dist
+          path: site/dist
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Deploy to Cloudflare Workers when configured
+        working-directory: worker
+        env:
+          DEPLOY_TO_CLOUDFLARE: ${{ inputs.deploy_to_cloudflare }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ "$DEPLOY_TO_CLOUDFLARE" != true ]; then
+            echo "Site built successfully; Cloudflare deployment was disabled for this run."
+            exit 0
+          fi
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "Site built successfully; add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets and re-run to publish live to Cloudflare Workers."
+            exit 0
+          fi
+          npx --yes wrangler deploy | tee wrangler-deploy.log
+          url="$(grep -oE 'https://[A-Za-z0-9._/-]+\.workers\.dev/?' wrangler-deploy.log | tail -n 1 || true)"
+          if [ -n "$url" ]; then
+            echo "Deployed workers.dev URL: $url"
+          else
+            echo "Wrangler deploy completed; see the deployment output above for the workers.dev URL."
+          fi

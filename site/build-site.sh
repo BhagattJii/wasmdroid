@@ -11,9 +11,14 @@ SERVE=${WASMDROID_IMAGE_DIR:?a folder with android.erofs and android.id}
 : "${KW_KERNEL:?the default kernel bundle (default.wasm)}" "${KW_DISTROS:?the distros folder}" "${KW_GL:?the GL build folder}"
 SITE=${SITE_DIR:-$R/site/dist} # env override: where the site is assembled
 TEST_KEY=1x00000000000000000000AA
-TURNSTILE_KEY=${TURNSTILE_KEY:-$TEST_KEY} # env override: the real site key for a deploy build (public)
+if [ "${SKIP_TURNSTILE:-0}" = 1 ]; then
+	TURNSTILE_KEY=none
+	TURNSTILE_TEST=
+else
+	TURNSTILE_KEY=${TURNSTILE_KEY:-$TEST_KEY} # env override: the real site key for a deploy build (public)
+	TURNSTILE_TEST=; [ "$TURNSTILE_KEY" != "$TEST_KEY" ] || TURNSTILE_TEST=1
+fi
 DISTRO_URL=${DISTRO_URL:-/files/distros/android.erofs} # env override: the image's path on the site (a deploy names it by image id)
-TURNSTILE_TEST=; [ "$TURNSTILE_KEY" != "$TEST_KEY" ] || TURNSTILE_TEST=1
 KERNEL_SHA=${WASMDROID_ANDROID_KERNEL_SHA256:-$(tr -d '[:space:]' <"$R/site/android-kernel.sha256")} # env override or the file
 mkdir -p "$R/logs"
 log=${BUILD_LOG:-$R/logs/build-site.log}
@@ -21,6 +26,9 @@ log=${BUILD_LOG:-$R/logs/build-site.log}
 {
 	echo "== build-site: $T at $(git -C "$T" rev-parse --short HEAD), $(date '+%F %T'), image $SERVE ($DISTRO_URL), test key: ${TURNSTILE_TEST:-no}"
 	cd "$T"
+	if [ "${APPLY_CUSTOM_PATCHES:-1}" != 0 ]; then
+		node "$R/site/patch-frontend.mjs" "$T/web"
+	fi
 	env npm_config_update_notifier=false \
 		KW_TURNSTILE_SITE_KEY=$TURNSTILE_KEY ${TURNSTILE_TEST:+KW_TURNSTILE_TEST=1} ${KW_WISP:+KW_WISP=$KW_WISP} \
 		KW_KERNEL=$KW_KERNEL KW_DISTROS=$KW_DISTROS KW_GL=$KW_GL KW_VK=0 \
